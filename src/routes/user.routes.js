@@ -1,12 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const userController = require('../controllers/user.controller');
+const verificationController = require('../controllers/verification.controller');
 const auth = require('../middleware/auth.middleware');
+const admin = require('../middleware/admin.middleware');
 const { createDedupeMiddleware } = require('../middleware/dedupe.middleware');
 
 // Dedupe middleware for profile reads (prevents duplicate simultaneous requests)
 const profileDedupe = createDedupeMiddleware(
-  (req) => req.user ? `profile:${req.params.id || req.user.phone}:${req.path}` : null,
+  (req) => req.user ? `profile:${req.user.phone}:${req.path}` : null,
   3000
 );
 
@@ -17,7 +19,11 @@ const searchDedupe = createDedupeMiddleware(
 
 router.post('/profile', auth, userController.createProfile);
 router.get('/profile/me', auth, userController.getMyProfile);
+router.post('/boost', auth, userController.activateBoost);
 router.get('/profile/:id', auth, profileDedupe, userController.getProfileById);
+router.get('/profile/:id/similar', auth, userController.getSimilarProfiles);
+router.get('/shortlist', auth, userController.getShortlist);
+router.put('/shortlist/:id', auth, userController.updateShortlist);
 router.get('/profiles', auth, searchDedupe, userController.getProfiles);
 
 // Astrology Insight
@@ -64,6 +70,14 @@ router.put('/hobbies', auth, userController.updateHobbies);
 router.get('/chats', auth, userController.getConversations);
 router.get('/chat/:targetUserId', auth, userController.getChatMessages);
 router.post('/chat/send', auth, userController.sendChatMessage);
+router.post('/chat/message/:id/react', auth, userController.reactToMessage);
+router.delete('/chat/message/:id', auth, userController.deleteMessage);
+
+// Photo verification
+router.get('/verification', auth, verificationController.getVerification);
+router.post('/verification', auth, verificationController.submitVerification);
+router.get('/admin/verifications', auth, admin, verificationController.getPendingVerifications);
+router.post('/admin/verifications/:userId', auth, admin, verificationController.decideVerification);
 
 // Admin Control Panel Routes
 router.post('/admin/push', auth, userController.adminBroadcastPush);

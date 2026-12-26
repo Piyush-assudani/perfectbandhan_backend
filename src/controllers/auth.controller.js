@@ -1,14 +1,19 @@
 const cacheService = require('../services/cache.service');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const userController = require('./user.controller');
 const whatsappService = require('../services/whatsapp.service');
+const mailService = require('../services/mail.service');
 const { GoogleGenAI } = require("@google/genai");
 const AppConfig = require('../models/config.model');
 const User = require('../models/user.model');
 const generateUniquePbId = require('../utils/generatePbId');
 const PhoneLog = require('../models/phonelog.model');
 const dbService = require('../services/db.service');
+const { PLACEHOLDER_EMAIL, isIncompleteUser } = require('../utils/userHelpers');
+
+const MAX_OTP_ATTEMPTS = 5;
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -47,7 +52,7 @@ exports.sendOtp = async (req, res) => {
 
     // Check for OTP cooldown to prevent WhatsApp bans
     const cooldownKey = `cooldown_${phone}`;
-    const remainingCooldown = cacheService.get(cooldownKey);
+    const remainingCooldown = await cacheService.get(cooldownKey);
     if (remainingCooldown) {
       return res.status(429).json({
         status: 'error',
@@ -56,7 +61,8 @@ exports.sendOtp = async (req, res) => {
     }
 
     // Generate OTP
-    const otp = Math.floor(1000 + Math.random() * 9000).toString();
+    const otp = crypto.randomInt(1000, 10000).toString();
+    await cacheService.delete(`otp_attempts_${phone}`);
 
     // Store OTP: prefer MongoDB (survives restarts), fall back to RAM cache if DB is down
     if (dbService.ready) {
@@ -64,7 +70,7 @@ exports.sendOtp = async (req, res) => {
       await User.findOneAndUpdate(
         { phone },
         { $set: { verificationOtp: otp, otpExpiresAt: expiresAt } },
-        { upsert: true, new: true }
+        { upsert: true, returnDocument: 'after' }
       );
     } else {
       // DB not ready — store OTP in-memory so user is not blocked
@@ -104,14 +110,20 @@ exports.verifyOtp = async (req, res) => {
   try {
     const { phone, otp } = req.body;
 
-    if (!phone || !otp) {
+    if (typeof phone !== 'string' || !phone || !otp) {
       return res.status(400).json({
         status: 'error',
         message: 'Phone number and OTP code are required.'
       });
     }
 
-    console.log(`[Auth] Verifying OTP "${otp}" for +91 ${phone}`);
+    // A 4-digit code is guessable, so allow only a few tries per code
+    const attemptsKey = `otp_attempts_${phone}`;
+    const attempts = ((await cacheService.get(attemptsKey)) || 0) + 1;
+    if (attempts > MAX_OTP_ATTEMPTS) {
+      return res.status(429).json({ status: 'error', message: 'Too many wrong attempts. Please request a new OTP.' });
+    }
+    await cacheService.set(attemptsKey, attempts, 300);
 
     const cleanOtp = String(otp).trim();
 
@@ -177,7 +189,7 @@ exports.loginWithPassword = async (req, res) => {
   try {
     const { phone, password } = req.body;
 
-    if (!phone || !password) {
+    if (typeof phone !== 'string' || typeof password !== 'string' || !phone || !password) {
       return res.status(400).json({
         status: 'error',
         message: 'Phone and Password are required.'
@@ -190,9 +202,12 @@ exports.loginWithPassword = async (req, res) => {
     const adminPassword = process.env.ADMIN_PASSWORD;
 
     if (adminPhone && adminPassword && phone === adminPhone) {
-      // Direct comparison if no hash provided in ENV, but recommended to put hash in ENV
-      if (password === adminPassword) {
-        console.log(`[Auth] Admin login successful for +91 ${phone}`);
+      // Once the admin has changed the password from the panel, the old ENV password stops working
+      const adminRecord = await User.findOne({ phone: adminPhone });
+      const isAdminMatch = adminRecord && adminRecord.adminPasswordSet
+        ? await bcrypt.compare(password, adminRecord.password)
+        : password === adminPassword;
+      if (isAdminMatch) {
         const token = jwt.sign({ phone, isAdmin: true }, JWT_SECRET, { expiresIn: '30d' });
         return res.status(200).json({
           status: 'success',
@@ -213,7 +228,7 @@ exports.loginWithPassword = async (req, res) => {
       if (dbPassword) {
         let isMatch = false;
         // Check if it is a bcrypt hash
-        if (dbPassword.startsWith('$2a$') || dbPassword.startsWith('$2b$')) {
+        if (/^\$2[aby]\$/.test(dbPassword)) {
           isMatch = await bcrypt.compare(password, dbPassword);
         } else {
           // Legacy plaintext fallback
@@ -227,7 +242,7 @@ exports.loginWithPassword = async (req, res) => {
         }
 
         if (isMatch) {
-          const isAdminUser = userProfile.isDeveloper || userProfile.isAdmin || false;
+          const isAdminUser = userProfile.isDeveloper === true;
           const token = jwt.sign({ phone, isAdmin: isAdminUser }, JWT_SECRET, { expiresIn: '30d' });
           const isProfileComplete = await userController.profileExists(phone);
           return res.status(200).json({
@@ -273,22 +288,50 @@ exports.getFirebaseConfig = (req, res) => {
   }
 };
 
+/** Decodes the Authorization header if there is a valid one; these routes also work without it. */
+function readSession(req) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  try {
+    return jwt.verify(header.slice(7), JWT_SECRET);
+  } catch (_) {
+    return null;
+  }
+}
+
 exports.setPassword = async (req, res) => {
   try {
     const { phone, password } = req.body;
-    if (!phone || !password) {
-      return res.status(400).json({ status: 'error', message: 'Phone and Password are required.' });
+    if (typeof phone !== 'string' || !/^[6-9]\d{9}$/.test(phone)) {
+      return res.status(400).json({ status: 'error', message: 'Enter a valid 10-digit Indian mobile number starting with 6-9.' });
     }
-    const User = require('../models/user.model');
-const generateUniquePbId = require('../utils/generatePbId');
-    
+    if (typeof password !== 'string' || password.length < 6) {
+      return res.status(400).json({ status: 'error', message: 'Password must be at least 6 characters.' });
+    }
+
+    // This route is public for new sign-ups. For an existing profile it would let anyone take the
+    // account over, so there it needs that user's own session or an admin's.
+    const session = readSession(req);
+    const isAdminSession = Boolean(session && session.isAdmin === true);
+    if (phone === process.env.ADMIN_PHONE && !isAdminSession) {
+      return res.status(403).json({ status: 'error', message: 'This number cannot be registered.' });
+    }
+    const existing = await User.findOne({ phone });
+    if (!isIncompleteUser(existing) && !isAdminSession && !(session && session.phone === phone)) {
+      return res.status(403).json({
+        status: 'registered',
+        message: 'This mobile number is already registered. Please login or use Forgot Password.'
+      });
+    }
+
     // Hash the password
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    let user = await User.findOne({ phone });
+    let user = existing;
     if (!user) {
-      // Create a skeleton user so password is set
+      // Skeleton account: only the required fields, so no made-up details can end up on a real profile.
+      // PLACEHOLDER_EMAIL marks it as incomplete until onboarding is submitted.
       user = new User({
         phone,
         pbId: await generateUniquePbId(),
@@ -297,17 +340,7 @@ const generateUniquePbId = require('../utils/generatePbId');
         gender: 'Male',
         firstName: 'New',
         lastName: 'User',
-        email: 'temp@sindhishadi.com',
-        dob: new Date('2000-01-01'),
-        height: "5'5\"",
-        city: 'City',
-        state: 'State',
-        maritalStatus: 'Never Married',
-        education: 'None',
-        profession: 'Not Working',
-        location: 'City, State',
-        incomeBracket: 'Private',
-        uploadedPhotos: ['uploaded_photo_0']
+        email: PLACEHOLDER_EMAIL
       });
       await user.save();
     } else {
@@ -320,8 +353,6 @@ const generateUniquePbId = require('../utils/generatePbId');
     return res.status(500).json({ status: 'error', message: 'Failed to configure account password.' });
   }
 };
-
-// Removed GoogleGenAI import since we are using hardcoded templates
 
 exports.generateBio = async (req, res) => {
   try {
@@ -388,6 +419,30 @@ exports.generateBio = async (req, res) => {
     return res.status(500).json({ status: 'error', message: 'Failed to generate bio.' });
   }
 };
+
+/** Returns the Google account behind an ID token, or null if it is invalid or meant for another app. */
+async function verifyGoogleToken(idToken) {
+  try {
+    const response = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
+    if (!response.ok) return null;
+    const token = await response.json();
+
+    // Client ids of our Google project start with the project number
+    const projectNumber = process.env.FIREBASE_MESSAGING_SENDER_ID;
+    const isOurClient =
+      token.aud === process.env.GOOGLE_CLIENT_ID ||
+      Boolean(projectNumber && String(token.aud).startsWith(`${projectNumber}-`));
+    if (!isOurClient) {
+      console.error('[Google Login] Rejected token for another client. Check GOOGLE_CLIENT_ID / FIREBASE_MESSAGING_SENDER_ID in .env.');
+      return null;
+    }
+    return token;
+  } catch (err) {
+    console.error('[Google Login] Token check failed:', err.message);
+    return null;
+  }
+}
+
 exports.googleLogin = async (req, res) => {
   try {
     const { idToken } = req.body;
@@ -395,25 +450,16 @@ exports.googleLogin = async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'ID Token is required.' });
     }
 
-    let decodedToken;
-    try {
-      const response = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`);
-      if (!response.ok) {
-        throw new Error('Invalid Google Sign-In token response');
-      }
-      decodedToken = await response.json();
-    } catch (err) {
-      console.error('[Google Login] Invalid token:', err);
+    const googleUser = await verifyGoogleToken(idToken);
+    if (!googleUser) {
       return res.status(401).json({ status: 'error', message: 'Invalid Google Sign-In token.' });
     }
 
-    const { email, sub: googleId } = decodedToken;
+    const { email, sub: googleId } = googleUser;
     if (!email) {
       return res.status(400).json({ status: 'error', message: 'Email not found in Google account.' });
     }
 
-    const User = require('../models/user.model');
-const generateUniquePbId = require('../utils/generatePbId');
     // Check if user already exists by email or googleId
     let user = await User.findOne({ $or: [{ email }, { googleId }] });
 
@@ -446,13 +492,9 @@ const generateUniquePbId = require('../utils/generatePbId');
 exports.checkPhone = async (req, res) => {
   try {
     const { phone } = req.body;
-    if (!phone) {
+    if (typeof phone !== 'string' || !phone) {
       return res.status(400).json({ status: 'error', message: 'Phone number is required.' });
     }
-    const User = require('../models/user.model');
-    const generateUniquePbId = require('../utils/generatePbId');
-    const PhoneLog = require('../models/phonelog.model');
-    
     // Log the phone number attempt
     try {
       await PhoneLog.create({ phone });
@@ -462,7 +504,7 @@ exports.checkPhone = async (req, res) => {
 
     const user = await User.findOne({ phone });
     // If the user exists and has a real first name (not a skeleton profile from setPassword)
-    if (user && user.firstName && user.email !== 'temp@sindhishadi.com') {
+    if (!isIncompleteUser(user)) {
       return res.status(200).json({ status: 'success', isRegistered: true, message: 'Phone number is already registered.' });
     }
     return res.status(200).json({ status: 'success', isRegistered: false });
@@ -495,7 +537,7 @@ exports.getEmailHint = async (req, res) => {
     }
 
     const user = await User.findOne({ phone });
-    if (!user || !user.email || user.email === 'temp@sindhishadi.com') {
+    if (!user || !user.email || isIncompleteUser(user)) {
       return res.status(404).json({ status: 'error', message: 'No account found with this phone number.' });
     }
 
@@ -511,46 +553,108 @@ exports.getEmailHint = async (req, res) => {
   }
 };
 
-/**
- * RESET PASSWORD WITH EMAIL VERIFICATION
- * POST /auth/reset-password-with-email
- * Body: { phone, email, newPassword }
- * Verifies email matches DB, then sets new bcrypt password
- */
-exports.resetPasswordWithEmail = async (req, res) => {
-  try {
-    const { phone, email, newPassword } = req.body;
+const RESET_CODE_TTL_MS = 10 * 60 * 1000;
+const RESET_CODE_RESEND_MS = 60 * 1000;
+const MAX_RESET_ATTEMPTS = 5;
 
-    if (!phone || !email || !newPassword) {
-      return res.status(400).json({ status: 'error', message: 'Phone, email and new password are required.' });
+/**
+ * FORGOT PASSWORD, STEP 1
+ * POST /auth/forgot-password  Body: { phone }
+ * Emails a 6-digit code to the registered address. When email is not set up on the server the app
+ * offers only the Google check, so the response says which one is possible.
+ */
+exports.forgotPassword = async (req, res) => {
+  try {
+    const { phone } = req.body;
+    if (typeof phone !== 'string' || !/^[6-9]\d{9}$/.test(phone)) {
+      return res.status(400).json({ status: 'error', message: 'Enter a valid 10-digit mobile number.' });
     }
-    if (!/^[6-9]\d{9}$/.test(phone)) {
-      return res.status(400).json({ status: 'error', message: 'Invalid phone number. Must be a valid 10-digit Indian mobile number starting with 6-9.' });
+    const user = await User.findOne({ phone });
+    if (!user || !user.email || isIncompleteUser(user)) {
+      return res.status(404).json({ status: 'error', message: 'No account with an email was found for this number.' });
     }
-    if (newPassword.length < 6) {
+
+    const maskedEmail = maskEmail(user.email);
+    const sentRecently = user.resetCodeSentAt && Date.now() - user.resetCodeSentAt.getTime() < RESET_CODE_RESEND_MS;
+    if (sentRecently) {
+      return res.status(200).json({ status: 'success', maskedEmail, codeSent: true });
+    }
+
+    const code = crypto.randomInt(100000, 1000000).toString();
+    const codeSent = await mailService.sendResetCode(user.email, code);
+    if (codeSent) {
+      await User.updateOne({ _id: user._id }, {
+        $set: {
+          resetCodeHash: await bcrypt.hash(code, 10),
+          resetCodeExpiresAt: new Date(Date.now() + RESET_CODE_TTL_MS),
+          resetCodeSentAt: new Date(),
+          resetCodeAttempts: 0
+        }
+      });
+    }
+    return res.status(200).json({ status: 'success', maskedEmail, codeSent });
+  } catch (error) {
+    console.error('[Auth forgotPassword Error]', error);
+    return res.status(500).json({ status: 'error', message: 'Could not start the password reset. Please try again.' });
+  }
+};
+
+/**
+ * FORGOT PASSWORD, STEP 2
+ * POST /auth/reset-password  Body: { phone, newPassword, code } or { phone, newPassword, idToken }
+ * Needs proof of access to the registered email: the emailed code, or a Google sign-in with it.
+ */
+exports.resetPassword = async (req, res) => {
+  try {
+    const { phone, newPassword, code, idToken } = req.body;
+    if (typeof phone !== 'string' || !/^[6-9]\d{9}$/.test(phone)) {
+      return res.status(400).json({ status: 'error', message: 'Enter a valid 10-digit mobile number.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6) {
       return res.status(400).json({ status: 'error', message: 'Password must be at least 6 characters.' });
     }
 
-    const user = await User.findOne({ phone });
-    if (!user || !user.email || user.email === 'temp@sindhishadi.com') {
-      return res.status(404).json({ status: 'error', message: 'No account found with this phone number.' });
+    let user;
+    if (typeof idToken === 'string' && idToken) {
+      const googleUser = await verifyGoogleToken(idToken);
+      user = await User.findOne({ phone });
+      const googleEmail = String((googleUser && googleUser.email) || '').toLowerCase();
+      const isVerified = googleUser && String(googleUser.email_verified) === 'true';
+      if (!user || !user.email || !isVerified || user.email.trim().toLowerCase() !== googleEmail) {
+        return res.status(400).json({ status: 'error', message: 'This Google account does not match the email on your profile.' });
+      }
+    } else {
+      // Counting the attempt in the same query keeps parallel guesses within the limit
+      user = await User.findOneAndUpdate(
+        { phone, resetCodeExpiresAt: { $gt: new Date() }, resetCodeAttempts: { $lt: MAX_RESET_ATTEMPTS } },
+        { $inc: { resetCodeAttempts: 1 } },
+        { returnDocument: 'after' }
+      );
+      if (!user || !user.resetCodeHash) {
+        return res.status(400).json({ status: 'error', message: 'This code has expired. Please request a new one.' });
+      }
+      if (!(await bcrypt.compare(String(code || '').trim(), user.resetCodeHash))) {
+        return res.status(400).json({ status: 'error', message: 'Wrong code. Please check your email and try again.' });
+      }
     }
 
-    // Case-insensitive email match
-    if (user.email.toLowerCase().trim() !== email.toLowerCase().trim()) {
-      console.warn(`[Auth] Wrong email for reset: +91 ${phone} entered "${email}" but DB has "${user.email}"`);
-      return res.status(400).json({ status: 'error', message: 'Email address does not match our records.' });
-    }
-
-    // Hash and save new password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
-    await User.updateOne({ phone }, { $set: { password: hashedPassword } });
-
-    console.log(`[Auth] ✅ Password reset successful for +91 ${phone}`);
+    await User.updateOne({ _id: user._id }, {
+      $set: { password: await bcrypt.hash(newPassword, 10) },
+      $unset: { resetCodeHash: 1, resetCodeExpiresAt: 1, resetCodeSentAt: 1, resetCodeAttempts: 1 }
+    });
     return res.status(200).json({ status: 'success', message: 'Password reset successfully. Please login.' });
   } catch (error) {
-    console.error('[Auth resetPasswordWithEmail Error]', error);
+    console.error('[Auth resetPassword Error]', error);
     return res.status(500).json({ status: 'error', message: 'Server error resetting password.' });
   }
 };
+
+/**
+ * Old app versions reset a password with nothing but the phone number and email address, which
+ * other people can know. That is no longer accepted.
+ */
+exports.resetPasswordWithEmail = (req, res) =>
+  res.status(400).json({
+    status: 'error',
+    message: 'Please update the app from the Play Store to reset your password.'
+  });

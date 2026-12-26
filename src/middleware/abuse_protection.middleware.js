@@ -102,8 +102,10 @@ const abuseProtectionMiddleware = async (req, res, next) => {
 
   // 2. Monitor response status when finished
   res.on('finish', () => {
-    // Treat 400 (bad input), 401 (auth failure), 403 (forbidden), 404 (scanning routes), 429 (rate-limit hit) as violation indicators
-    if ([400, 401, 403, 404, 429].includes(res.statusCode)) {
+    // Bad input, auth failures, rate-limit hits and unknown URLs look like abuse. A 403 "locked" profile
+    // or a 404 from a real route is normal app usage, and many mobile users share one carrier IP.
+    const isUnknownRoute = res.statusCode === 404 && !req.route;
+    if (isUnknownRoute || [400, 401, 429].includes(res.statusCode)) {
       recordViolation(clientIp);
     }
   });

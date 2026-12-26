@@ -204,6 +204,9 @@ async function seedDatabase() {
 
     // 1. Delete existing collection data
     console.log('[Seeding] Clearing existing User and Interest collections...');
+    if (!process.argv.includes('--wipe-all-users')) {
+      throw new Error('This deletes EVERY user in the database set in MONGO_URI. Re-run with --wipe-all-users if that is what you want.');
+    }
     await User.deleteMany({});
     await Interest.deleteMany({});
     console.log('[Seeding] Collections cleared.');

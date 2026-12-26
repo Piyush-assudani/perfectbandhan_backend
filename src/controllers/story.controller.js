@@ -3,6 +3,8 @@ const Story = require('../models/story.model');
 const User = require('../models/user.model');
 const Block = require('../models/block.model');
 const redisService = require('../services/redis.service');
+const cloudinaryService = require('../services/cloudinary.service');
+const { publicPhoto } = require('../utils/userHelpers');
 
 // Fast in-memory stories fallback cache
 const memoryStoriesCache = {
@@ -74,9 +76,7 @@ exports.createStory = async (req, res) => {
     }
 
     const authorName = `${authorUser.firstName || ''} ${authorUser.lastName || ''}`.trim() || 'Community Member';
-    const authorPhoto = (authorUser.uploadedPhotos && authorUser.uploadedPhotos.length > 0)
-      ? authorUser.uploadedPhotos[0]
-      : '';
+    const authorPhoto = publicPhoto(authorUser);
 
     // Calculate age safely
     let age = null;
@@ -89,6 +89,13 @@ exports.createStory = async (req, res) => {
     }
 
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours TTL
+
+    // Base64 from the gallery goes to Cloudinary; anything else must be a web URL
+    if (mediaUrl.startsWith('data:image/')) {
+      mediaUrl = await cloudinaryService.uploadImage(mediaUrl);
+    } else if (mediaUrl && !/^https?:\/\//i.test(mediaUrl)) {
+      return res.status(400).json({ status: 'error', message: 'Please provide a valid image URL (starting with https://).' });
+    }
 
     const newStory = new Story({
       author: authorUser._id,
@@ -117,7 +124,7 @@ exports.createStory = async (req, res) => {
     console.error('[Create Story Error]:', error);
     return res.status(500).json({
       status: 'error',
-      message: 'Failed to create story: ' + (error.message || 'Server error')
+      message: 'Failed to create story. Please try again.'
     });
   }
 };
@@ -176,14 +183,19 @@ exports.getActiveStories = async (req, res) => {
       const phone = story.authorPhone;
       if (blockedPhones.has(phone)) continue;
 
+      // The TTL index purges only about once a minute, and the list above can come from cache
+      if (new Date(story.expiresAt) <= now) continue;
+
       const isMine = Boolean(currentPhone && phone === currentPhone);
-      const isViewed = Boolean(currentPhone && Array.isArray(story.views) && story.views.some(v => v.phone === currentPhone));
+      // Members see each other's user id instead of the phone number
+      const publicAuthorId = isMine ? phone : String(story.author || '');
+      const isViewed = isMine || Boolean(currentPhone && Array.isArray(story.views) && story.views.some(v => v.phone === currentPhone));
       const isLiked = Boolean(currentPhone && Array.isArray(story.likes) && story.likes.some(l => l.phone === currentPhone));
 
       const formattedStory = {
         id: story._id.toString(),
         _id: story._id.toString(),
-        authorPhone: story.authorPhone,
+        authorPhone: publicAuthorId,
         authorName: story.authorName,
         authorPhoto: story.authorPhoto,
         authorCity: story.authorCity,
@@ -204,7 +216,7 @@ exports.getActiveStories = async (req, res) => {
 
       if (!authorMap.has(phone)) {
         authorMap.set(phone, {
-          authorPhone: story.authorPhone,
+          authorPhone: publicAuthorId,
           authorName: story.authorName,
           authorPhoto: story.authorPhoto,
           authorCity: story.authorCity,
@@ -260,15 +272,18 @@ exports.viewStory = async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Invalid story ID format.' });
     }
 
-    const story = await Story.findOne({ _id: id });
+    let story = await Story.findOneAndUpdate(
+      { _id: id, 'views.phone': { $ne: currentPhone }, authorPhone: { $ne: currentPhone } },
+      { $push: { views: { phone: currentPhone, viewedAt: new Date() } } },
+      { returnDocument: 'after' }
+    );
+    if (story) {
+      await invalidateStoriesCache();
+    } else {
+      story = await Story.findOne({ _id: id }); // already viewed, or the author's own story
+    }
     if (!story) {
       return res.status(404).json({ status: 'error', message: 'Story not found or expired.' });
-    }
-
-    const alreadyViewed = Array.isArray(story.views) && story.views.some(v => v.phone === currentPhone);
-    if (!alreadyViewed) {
-      story.views.push({ phone: currentPhone, viewedAt: new Date() });
-      await story.save();
     }
 
     return res.status(200).json({
@@ -296,23 +311,24 @@ exports.likeStory = async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Invalid story ID format.' });
     }
 
-    const story = await Story.findOne({ _id: id });
+    let isLiked = true;
+    let story = await Story.findOneAndUpdate(
+      { _id: id, 'likes.phone': { $ne: currentPhone } },
+      { $push: { likes: { phone: currentPhone, likedAt: new Date() } } },
+      { returnDocument: 'after' }
+    );
+    if (!story) {
+      isLiked = false;
+      story = await Story.findOneAndUpdate(
+        { _id: id },
+        { $pull: { likes: { phone: currentPhone } } },
+        { returnDocument: 'after' }
+      );
+    }
     if (!story) {
       return res.status(404).json({ status: 'error', message: 'Story not found or expired.' });
     }
-
-    const existingIndex = story.likes.findIndex(l => l.phone === currentPhone);
-    let isLiked = false;
-
-    if (existingIndex > -1) {
-      story.likes.splice(existingIndex, 1);
-      isLiked = false;
-    } else {
-      story.likes.push({ phone: currentPhone, likedAt: new Date() });
-      isLiked = true;
-    }
-
-    await story.save();
+    await invalidateStoriesCache();
 
     return res.status(200).json({
       status: 'success',
@@ -345,7 +361,7 @@ exports.deleteStory = async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Story not found.' });
     }
 
-    if (story.authorPhone !== currentPhone && !req.user.isAdmin && !req.user.isDeveloper) {
+    if (story.authorPhone !== currentPhone && !req.user.isAdmin) {
       return res.status(403).json({ status: 'error', message: 'You can only delete your own stories.' });
     }
 

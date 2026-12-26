@@ -4,6 +4,7 @@ const http = require('http');
 const dbService = require('./services/db.service');
 const whatsappService = require('./services/whatsapp.service');
 const socketService = require('./services/socket.service');
+const redisService = require('./services/redis.service');
 
 // ─── Global Fail-safes ────────────────────────────────────────────────────────
 process.on('uncaughtException', (err) => {
@@ -41,6 +42,9 @@ async function startServer() {
     const shutdown = async (signal) => {
       console.log(`\n[Server] ${signal} received, shutting down gracefully...`);
       
+      // Open sockets would keep the HTTP server from closing
+      socketService.close();
+      
       // Stop accepting new connections
       httpServer.close(async () => {
         console.log('[Server] HTTP server closed');
@@ -65,23 +69,6 @@ async function startServer() {
     
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     process.on('SIGINT', () => shutdown('SIGINT'));
-    
-    // Health check endpoint
-    app.get('/health', async (req, res) => {
-      const dbReady = dbService.ready;
-      const redisReady = await redisService.healthCheck();
-      
-      res.status(dbReady && redisReady ? 200 : 503).json({
-        status: dbReady && redisReady ? 'healthy' : 'degraded',
-        timestamp: new Date().toISOString(),
-        services: {
-          database: dbReady ? 'connected' : 'disconnected',
-          redis: redisReady ? 'connected' : 'disconnected',
-          circuitBreaker: dbService._circuitBreaker?.state || 'unknown'
-        },
-        pool: dbService.getPoolStats()
-      });
-    });
     
     httpServer.listen(PORT, '0.0.0.0', () => {
       console.log('==================================================');

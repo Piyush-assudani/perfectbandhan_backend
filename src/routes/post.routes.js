@@ -5,7 +5,7 @@ const auth = require('../middleware/auth.middleware');
 const { createDedupeMiddleware } = require('../middleware/dedupe.middleware');
 
 const postDedupe = createDedupeMiddleware(
-  (req) => req.user ? `posts:${req.user.phone}:${req.path}` : null,
+  (req) => req.user ? `posts:${req.user.phone}:${req.originalUrl}` : null,
   500
 );
 

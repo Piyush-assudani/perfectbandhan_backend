@@ -21,9 +21,13 @@ exports.getUserNotifications = async (req, res) => {
         },
         { deletedBy: { $ne: userPhone } }
       ]
-    }).sort({ createdAt: -1 });
+    }).sort({ createdAt: -1 }).limit(100).lean();
     
-    res.json(notifications);
+    // readBy/deletedBy hold the phone numbers of every other user, so return only the caller's own state
+    res.json(notifications.map(({ deletedBy, readBy, ...notification }) => ({
+      ...notification,
+      readBy: (readBy || []).includes(userPhone) ? [userPhone] : []
+    })));
   } catch (error) {
     console.error('[Notification Controller] getUserNotifications Error:', error);
     res.status(500).json({ message: 'Server error fetching notifications' });
@@ -39,7 +43,7 @@ exports.markAllRead = async (req, res) => {
         $or: [{ targetPhone: null }, { targetPhone: userPhone }],
         readBy: { $ne: userPhone }
       },
-      { $push: { readBy: userPhone } }
+      { $addToSet: { readBy: userPhone } }
     );
     res.json({ message: 'All marked as read' });
   } catch (error) {
@@ -102,14 +106,7 @@ exports.createNotification = async (req, res) => {
           fcmService.sendPushNotification(user.fcmToken, title, body);
         }
       } else {
-        const users = await User.find({ fcmToken: { $exists: true, $ne: '' } }).lean();
-        const tokens = users.map(u => u.fcmToken).filter(Boolean);
-        if (tokens.length > 0) {
-          // Batch send using Promise.allSettled to avoid sequential blocking
-          await Promise.allSettled(
-            tokens.map(token => fcmService.sendPushNotification(token, title, body))
-          );
-        }
+        await fcmService.broadcast(title, body);
       }
     } catch (pushErr) {
       console.error('[Notification Controller] Push error:', pushErr);

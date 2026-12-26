@@ -16,7 +16,9 @@ const InterestSchema = new mongoose.Schema({
     enum: ['pending', 'accepted', 'rejected'],
     default: 'pending',
     index: true
-  }
+  },
+  isSuper: { type: Boolean, default: false },
+  note: { type: String, default: '' }
 }, {
   timestamps: true
 });

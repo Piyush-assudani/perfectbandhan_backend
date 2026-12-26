@@ -1,11 +1,11 @@
 const express = require('express');
-const cors = require('cors');
-const path = require('path');
 const compression = require('compression');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
-const RedisStore = require('rate-limit-redis');
+const { RedisStore } = require('rate-limit-redis');
 const redisService = require('./services/redis.service');
+const dbService = require('./services/db.service');
+const { calculateAge, userLookup, isObjectId, publicPhoto } = require('./utils/userHelpers');
 const authRoutes = require('./routes/auth.routes');
 const userRoutes = require('./routes/user.routes');
 const notificationRoutes = require('./routes/notification.routes');
@@ -17,7 +17,7 @@ const { abuseProtectionMiddleware } = require('./middleware/abuse_protection.mid
 const app = express();
 app.set('trust proxy', 1); // Fixes express-rate-limit error behind Nginx/Proxy
 
-// ─── Global 10-Second Request Timeout Middleware ──────────────────────────────
+// ─── Global 30-Second Request Timeout Middleware ──────────────────────────────
 app.use((req, res, next) => {
   const timeout = setTimeout(() => {
     if (!res.headersSent) {
@@ -33,7 +33,7 @@ app.use((req, res, next) => {
 });
 
 // ─── Redis-based Rate Limiters (distributed across instances) ───────────────────
-const createRedisLimiter = (windowMs, max, message, keyPrefix) => {
+const createRedisLimiter = (windowMs, max, message, keyPrefix, options = {}) => {
   if (!redisService.isReady) {
     // Fallback to memory store if Redis not ready
     return rateLimit({
@@ -42,6 +42,7 @@ const createRedisLimiter = (windowMs, max, message, keyPrefix) => {
       standardHeaders: true,
       legacyHeaders: false,
       message: { status: 'error', message },
+      ...options,
     });
   }
   
@@ -51,13 +52,13 @@ const createRedisLimiter = (windowMs, max, message, keyPrefix) => {
     standardHeaders: true,
     legacyHeaders: false,
     store: new RedisStore({
-      sendCommand: (...args) => redisService.client.sendCommand(args),
+      sendCommand: (...args) => redisService.client.call(...args),
       prefix: `rl:${keyPrefix}:`,
     }),
-    keyGenerator: (req) => req.ip,
     handler: (req, res) => {
       res.status(429).json({ status: 'error', message });
     },
+    ...options,
   });
 };
 
@@ -68,11 +69,12 @@ const otpRateLimiter = createRedisLimiter(
   'otp'
 );
 
-// Login Rate Limiter: 10 per IP per 15 minutes
+// Login Rate Limiter: 10 failed attempts per IP per 15 minutes
 const loginRateLimiter = createRedisLimiter(
   15 * 60 * 1000, 10,
   'Too many login attempts. Please try again after 15 minutes.',
-  'login'
+  'login',
+  { skipSuccessfulRequests: true }
 );
 
 // Profile write Rate Limiter: 30 per IP per minute (create/update profile)
@@ -119,13 +121,16 @@ app.use(helmet({
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-  res.header('Access-Control-Allow-Headers', '*');
+  // A '*' wildcard does not cover Authorization, so echo back exactly what the browser asked for
+  res.header(
+    'Access-Control-Allow-Headers',
+    req.headers['access-control-request-headers'] || 'Content-Type, Authorization'
+  );
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
   next();
 });
-app.use(cors());
 app.use(compression({
   level: 6,
   threshold: 1024, // Only compress responses > 1KB
@@ -171,7 +176,7 @@ app.use('/api/v1/auth/verify-otp', otpRateLimiter);
 app.use('/api/v1/auth/login-pass', loginRateLimiter);
 app.use('/api/v1/auth/google-login', loginRateLimiter);
 app.use('/api/v1/auth/set-password', loginRateLimiter);
-app.use('/api/v1/auth/reset-password-with-email', loginRateLimiter);
+app.use('/api/v1/auth/reset-password', loginRateLimiter);
 app.use('/api/v1/user/profile', profileWriteLimiter);
 app.use('/api/v1/user/chat/send', chatLimiter);
 app.use('/api/v1/user/profiles', searchLimiter);
@@ -188,28 +193,58 @@ app.get('/', (req, res) => {
   });
 });
 
+// Health check. Redis is optional: without REDIS_URL the app runs on in-memory caches.
+app.get('/health', async (req, res) => {
+  const dbReady = dbService.ready;
+  const usesRedis = Boolean(process.env.REDIS_URL);
+  const redisReady = usesRedis && await redisService.healthCheck();
+  const healthy = dbReady && (!usesRedis || redisReady);
+
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'healthy' : 'degraded',
+    timestamp: new Date().toISOString(),
+    services: {
+      database: dbReady ? 'connected' : 'disconnected',
+      redis: usesRedis ? (redisReady ? 'connected' : 'disconnected') : 'not configured'
+    }
+  });
+});
+
 // Privacy Policy page
 app.get('/privacy', (req, res) => {
-  res.sendFile(path.join(__dirname, '../public/privacy.html'));
+  res.redirect('https://perfectbandhan.in/privacy-policy.html');
 });
+
+const escapeHtml = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char]);
 
 // Public Profile Web Share Route
 app.get('/p/:pbId', async (req, res) => {
   try {
     const User = require('./models/user.model');
     const { pbId } = req.params;
-    const user = await User.findOne({ pbId });
+    const isValidId = isObjectId(pbId) || /^PB-[0-9A-Z]+$/i.test(pbId);
+    const user = isValidId ? await User.findOne(userLookup(pbId)) : null;
 
-    if (!user) {
+    if (!user || user.profileHidden || user.isActive === false) {
       return res.status(404).send('<h1>Profile Not Found</h1><p>The profile you are looking for does not exist or the link is invalid.</p>');
     }
 
     // Server-Side Rendering (SSR) HTML for WhatsApp/Social Media OpenGraph previews
-    const photoUrl = (user.uploadedPhotos && user.uploadedPhotos.length > 0) ? user.uploadedPhotos[0] : 'https://perfectbandhan.com/default_avatar.png';
-    const fullName = `${user.firstName} ${user.lastName}`;
-    const location = `${user.city}, ${user.state}`;
-    const details = `${user.age || 25} yrs • ${user.height} • ${user.profession} • ${location}`;
-    const hostUrl = `${req.protocol}://${req.get('host')}/p/${pbId}`;
+    // Everything below is user input, so it is escaped before going into the page
+    const photo = publicPhoto(user);
+    const photoUrl = escapeHtml(/^https?:\/\//.test(photo) ? photo : 'https://perfectbandhan.in/assets/banner.png');
+    const fullName = escapeHtml(`${user.firstName || ''} ${user.lastName || ''}`.trim());
+    const age = calculateAge(user.dob);
+    const details = escapeHtml(
+      [age && `${age} yrs`, user.height, user.profession, [user.city, user.state].filter(Boolean).join(', ')]
+        .filter(Boolean)
+        .join(' • ')
+    );
+    const shownId = escapeHtml(user.pbId || '');
+    const hostUrl = escapeHtml(`${req.protocol}://${req.get('host')}/p/${pbId}`);
 
     const html = `
 <!DOCTYPE html>
@@ -243,9 +278,9 @@ app.get('/p/:pbId', async (req, res) => {
     <div class="info">
       <h1>${fullName}</h1>
       <p>${details}</p>
-      <div class="pb-id">ID: ${pbId}</div>
+      ${shownId ? `<div class="pb-id">ID: ${shownId}</div>` : ''}
     </div>
-    <a href="https://play.google.com/store/apps/details?id=com.perfectbandhan.app" class="cta">Download App to Connect</a>
+    <a href="https://play.google.com/store/apps/details?id=com.piyush.assudani" class="cta">Download App to Connect</a>
   </div>
 </body>
 </html>
@@ -274,7 +309,9 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.too.large') {
     return res.status(413).json({ status: 'error', message: 'Payload size limit exceeded. Please upload smaller images.' });
   }
-  return res.status(500).json({ status: 'error', message: err.message || 'Internal server error.' });
+  if (res.headersSent) return next(err);
+  console.error('[Unhandled Route Error]', err);
+  return res.status(500).json({ status: 'error', message: 'Internal server error.' });
 });
 
 // Catch-all route not found handler

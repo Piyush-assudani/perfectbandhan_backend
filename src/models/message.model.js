@@ -21,6 +21,17 @@ const MessageSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  image: { type: String, default: '' },
+  replyTo: {
+    id: { type: String },
+    text: { type: String },
+    sender: { type: String }
+  },
+  reactions: {
+    type: [{ _id: false, userId: String, emoji: String }],
+    default: []
+  },
+  isDeleted: { type: Boolean, default: false },
   status: {
     type: String,
     enum: ['sent', 'delivered', 'read'],

@@ -45,7 +45,7 @@ const UserSchema = new mongoose.Schema({
   },
   email: {
     type: String,
-    required: true
+    default: '' // optional: onboarding can be saved before the email step
   },
   caste: {
     type: String
@@ -119,6 +119,14 @@ const UserSchema = new mongoose.Schema({
     default: ''
   },
   weight: {
+    type: String,
+    default: ''
+  },
+  fatherName: {
+    type: String,
+    default: ''
+  },
+  motherName: {
     type: String,
     default: ''
   },
@@ -269,7 +277,7 @@ const UserSchema = new mongoose.Schema({
   },
   lastResetMonth: {
     type: Number,
-    default: new Date().getMonth()
+    default: () => new Date().getMonth()
   },
   // --- Profile Settings & Privacy ---
   familyType: {
@@ -311,6 +319,7 @@ const UserSchema = new mongoose.Schema({
     maxAge: { type: Number, default: 26 },
     minHeight: { type: String, default: "5'0\"" },
     maxHeight: { type: String, default: "5'10\"" },
+    maritalStatus: { type: [String], default: undefined },
     country: { type: String, default: 'India' },
     state: { type: String, default: 'Not set' },
     city: { type: String, default: 'Not set' },
@@ -321,7 +330,13 @@ const UserSchema = new mongoose.Schema({
     education: { type: [String], default: [] },
     professionSector: { type: [String], default: [] },
     incomeRupees: { type: String, default: '0 and above' },
-    incomeDollars: { type: String, default: '0 and above' }
+    incomeDollars: { type: String, default: '0 and above' },
+    gender: { type: String },
+    relationships: { type: [String], default: undefined },
+    kids: { type: [String], default: undefined },
+    smoking: { type: [String], default: undefined },
+    exercise: { type: [String], default: undefined },
+    eatingHabits: { type: [String], default: undefined }
   },
   hobbies: {
     type: [String],
@@ -354,6 +369,7 @@ const UserSchema = new mongoose.Schema({
     default: ''
   },
   profileVisits: { type: Number, default: 0 },
+  notifiedProfileVisits: { type: Number, default: 0 }, // visits already reported by the daily push
   contactViews: { type: Number, default: 0 },
   visitedBy: { type: [String], default: [] },
   contactViewedBy: { type: [String], default: [] },
@@ -363,9 +379,39 @@ const UserSchema = new mongoose.Schema({
   totalInterestsRepliedIn24h: { type: Number, default: 0 },
   replyRate: { type: Number, default: 0 },
   activityScore: { type: Number, default: 0 },
+  lastActiveAt: { type: Date },
   isSeriousSeeker: { type: Boolean, default: false },
   adminRankScore: { type: Number, default: 0 },
-  isDeveloper: { type: Boolean, default: false }
+  // Free 24-hour boost, usable once every 30 days
+  boostedUntil: { type: Date },
+  lastBoostAt: { type: Date },
+  notificationPrefs: {
+    matches: { type: Boolean, default: true },
+    messages: { type: Boolean, default: true },
+    dailyPicks: { type: Boolean, default: true }
+  },
+  // Forgot password: only a hash of the emailed code is stored
+  resetCodeHash: { type: String },
+  resetCodeExpiresAt: { type: Date },
+  resetCodeSentAt: { type: Date },
+  resetCodeAttempts: { type: Number, default: 0 },
+  isDeveloper: { type: Boolean, default: false },
+  shortlist: { type: [String], default: [] }, // user ids, newest last
+  superInterestsAt: { type: [Date], default: [] }, // when recent super interests were sent, for the daily limit
+  prompts: {
+    type: [{ _id: false, question: String, answer: String }],
+    default: []
+  },
+  // Selfie check by an admin. The selfie is stored privately and removed after the decision.
+  verification: {
+    status: { type: String, enum: ['none', 'pending', 'verified', 'rejected'], default: 'none' },
+    pose: { type: String, default: '' },
+    selfieId: { type: String, default: '' },
+    reason: { type: String, default: '' },
+    submittedAt: { type: Date }
+  },
+  // Set once the main admin replaces ADMIN_PASSWORD from the panel; login then uses the stored hash
+  adminPasswordSet: { type: Boolean, default: false }
 }, {
   timestamps: true
 });

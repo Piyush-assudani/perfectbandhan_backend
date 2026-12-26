@@ -1,19 +1,41 @@
+const jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const { createAdapter } = require('@socket.io/redis-adapter');
-const { createClient } = require('redis');
-const Message = require('../models/message.model');
-const Conversation = require('../models/conversation.model');
+const User = require('../models/user.model');
 const redisService = require('./redis.service');
+const chatService = require('./chat.service');
 
-// In-memory Map to track online users: userId -> socket.id
-const onlineUsers = new Map();
+const MAX_MESSAGES_PER_SECOND = 3;
+const SPAM_BLOCK_MS = 60 * 1000;
 
-// Rate limiter trackers
+// Rate limiter trackers: userId -> state
 const rateLimits = new Map();
 const blockList = new Map();
 
 let io;
-let pubClient, subClient;
+
+const roomFor = (userId) => `user_${userId}`;
+
+/** Returns an error message if the user is sending too fast, otherwise null. */
+function checkSpam(userId) {
+  const now = Date.now();
+  if (now < (blockList.get(userId) || 0)) {
+    return 'Rate limit exceeded. Blocked for 1 minute.';
+  }
+  blockList.delete(userId);
+
+  const rate = rateLimits.get(userId);
+  if (!rate || now - rate.startTime >= 1000) {
+    rateLimits.set(userId, { count: 1, startTime: now });
+    return null;
+  }
+  rate.count++;
+  if (rate.count > MAX_MESSAGES_PER_SECOND) {
+    blockList.set(userId, now + SPAM_BLOCK_MS);
+    return 'Sending too fast! Blocked for 1 minute.';
+  }
+  return null;
+}
 
 exports.init = async (httpServer) => {
   io = new Server(httpServer, {
@@ -27,8 +49,8 @@ exports.init = async (httpServer) => {
   // Initialize Redis adapter for multi-instance scaling
   if (redisService.isReady && redisService.client) {
     try {
-      pubClient = redisService.client.duplicate();
-      subClient = redisService.client.duplicate();
+      const pubClient = redisService.client.duplicate();
+      const subClient = redisService.client.duplicate();
       await pubClient.connect();
       await subClient.connect();
       io.adapter(createAdapter(pubClient, subClient));
@@ -38,108 +60,95 @@ exports.init = async (httpServer) => {
     }
   }
 
-  io.on('connection', (socket) => {
-    const userId = socket.handshake.query.userId;
-    
-    if (userId) {
-      onlineUsers.set(userId, socket.id);
-      socket.join(`user_${userId}`);
-      console.log(`User connected: ${userId} with socket ID: ${socket.id}`);
-    } else {
-      console.warn(`Connection attempt without userId: ${socket.id}`);
+  // The user is taken from the signed token. A userId sent by the client is never trusted.
+  io.use(async (socket, next) => {
+    try {
+      const token = (socket.handshake.auth && socket.handshake.auth.token) || socket.handshake.query.token;
+      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const user = decoded.phone
+        ? await User.findOne({ phone: decoded.phone })
+        : decoded.googleId
+          ? await User.findOne({ googleId: decoded.googleId })
+          : null;
+      if (!user) return next(new Error('Unauthorized'));
+      socket.data.userId = user._id.toString();
+      socket.data.phone = user.phone;
+      return next();
+    } catch (_) {
+      return next(new Error('Unauthorized'));
     }
+  });
+
+  io.on('connection', (socket) => {
+    const { userId, phone } = socket.data;
+    socket.join(roomFor(userId));
 
     socket.on('sendMessage', async (payload) => {
+      const { id: localId, receiverId, text } = payload || {};
       try {
-        const { senderId, receiverId, text } = payload;
-        
-        if (!senderId || !receiverId || !text) {
-          throw new Error('Invalid payload');
-        }
+        const spamError = checkSpam(userId);
+        if (spamError) return socket.emit('messageError', { error: spamError, localId });
 
-        const now = Date.now();
-
-        // Check if user is currently blocked
-        if (blockList.has(senderId) && now < blockList.get(senderId)) {
-          return socket.emit('messageError', { error: 'Rate limit exceeded. Blocked for 1 minute.' });
-        }
-
-        // Track messages per second
-        const userRate = rateLimits.get(senderId) || { count: 0, startTime: now };
-        
-        if (now - userRate.startTime < 1000) {
-          userRate.count++;
-          if (userRate.count > 3) {
-            blockList.set(senderId, now + 60000);
-            return socket.emit('messageError', { error: 'Sending too fast! Blocked for 1 minute.' });
-          }
-        } else {
-          userRate.count = 1;
-          userRate.startTime = now;
-        }
-        rateLimits.set(senderId, userRate);
-
-        // Check or create conversation
-        let conversation = await Conversation.findOne({
-          participants: { $all: [senderId, receiverId] }
-        });
-
-        if (!conversation) {
-          conversation = new Conversation({
-            participants: [senderId, receiverId],
-            lastMessage: text
-          });
-          await conversation.save();
-        } else {
-          conversation.lastMessage = text;
-          await conversation.save();
-        }
-
-        // Create the message
-        const newMessage = new Message({
-          conversationId: conversation._id,
-          senderId,
-          receiverId,
-          text,
-          status: 'sent',
-          isRead: false
-        });
-
-        await newMessage.save();
-
-        // Emit message to receiver if they are online (works across instances via Redis adapter)
-        const receiverSocketId = onlineUsers.get(receiverId);
-        
-        if (receiverSocketId) {
-          io.to(receiverSocketId).emit('receiveMessage', newMessage);
-          
-          newMessage.status = 'delivered';
-          await newMessage.save();
-        }
-        
-        // Acknowledge back to sender
-        socket.emit('messageSent', { ...newMessage.toJSON(), localId: payload.id });
-
+        const message = await chatService.sendMessage({ callerPhone: phone, targetUserId: receiverId, text });
+        socket.emit('messageSent', { ...message, localId });
       } catch (error) {
-        console.error('Socket sendMessage Error:', error);
-        socket.emit('messageError', { error: 'Failed to send message.' });
+        if (!(error instanceof chatService.ChatError)) {
+          console.error('Socket sendMessage Error:', error);
+        }
+        socket.emit('messageError', {
+          error: error instanceof chatService.ChatError ? error.message : 'Failed to send message.',
+          localId
+        });
+      }
+    });
+
+    // Typing dots. The permission is remembered for a minute so that not every keystroke hits the database.
+    const typingAllowed = new Map();
+    socket.on('typing', async (payload) => {
+      const receiverId = payload && payload.receiverId;
+      if (typeof receiverId !== 'string') return;
+      try {
+        let entry = typingAllowed.get(receiverId);
+        if (!entry || Date.now() > entry.until) {
+          entry = { isAllowed: await chatService.canChat(phone, receiverId), until: Date.now() + 60 * 1000 };
+          if (typingAllowed.size > 50) typingAllowed.clear();
+          typingAllowed.set(receiverId, entry);
+        }
+        if (entry.isAllowed) exports.emitToUser(receiverId, 'typing', { from: userId });
+      } catch (error) {
+        console.warn('[Socket.io] Typing failed:', error.message);
+      }
+    });
+
+    socket.on('markRead', async (payload) => {
+      try {
+        await chatService.markRead({ callerId: userId, targetUserId: payload && payload.senderId });
+      } catch (error) {
+        console.warn('[Socket.io] markRead failed:', error.message);
       }
     });
 
     socket.on('disconnect', () => {
-      if (userId) {
-        onlineUsers.delete(userId);
-        console.log(`User disconnected: ${userId}`);
-      }
+      rateLimits.delete(userId);
     });
   });
 };
 
-exports.getIo = () => {
-  if (!io) {
-    throw new Error('Socket.io not initialized!');
+exports.isUserOnline = async (userId) => {
+  if (!io) return false;
+  try {
+    const sockets = await io.in(roomFor(userId)).fetchSockets();
+    return sockets.length > 0;
+  } catch (err) {
+    console.warn('[Socket.io] Presence check failed:', err.message);
+    return false;
   }
-  return io;
 };
 
-exports.getOnlineUsers = () => onlineUsers;
+exports.emitToUser = (userId, event, payload) => {
+  if (io) io.to(roomFor(userId)).emit(event, payload);
+};
+
+exports.close = () => {
+  if (io) io.disconnectSockets(true);
+};

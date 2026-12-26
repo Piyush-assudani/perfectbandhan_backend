@@ -2,27 +2,48 @@ const mongoose = require('mongoose');
 const Post = require('../models/post.model');
 const User = require('../models/user.model');
 const Block = require('../models/block.model');
-const redisService = require('../services/redis.service');
-
-// Fast in-memory feed cache fallback
-const feedCache = {
-  data: null,
-  timestamp: 0,
-  TTL_MS: 10 * 1000 // 10 seconds cache for page 1
-};
+const cloudinaryService = require('../services/cloudinary.service');
+const { isObjectId, publicPhoto } = require('../utils/userHelpers');
 
 // Anti-spam tracker for comments (phone -> timestamp)
 const recentCommentTimes = new Map();
 
-// Invalidate feed cache when posts change
-const invalidateFeedCache = async () => {
-  feedCache.data = null;
-  feedCache.timestamp = 0;
-  if (redisService.isReady) {
-    try {
-      await redisService.del('cache:feed:page1');
-    } catch (_) {}
-  }
+// Members see each other's user id instead of the phone number
+const publicAuthorId = (post, isMine) =>
+  isMine ? post.authorPhone : (post.author ? post.author.toString() : '');
+
+const formatPost = (post, currentPhone) => {
+  const isMine = post.authorPhone === currentPhone;
+  const likes = post.likes || [];
+  const comments = post.comments || [];
+  return {
+    id: post._id.toString(),
+    _id: post._id.toString(),
+    authorPhone: publicAuthorId(post, isMine),
+    authorName: post.authorName,
+    authorPhoto: post.authorPhoto,
+    authorCity: post.authorCity,
+    location: post.location,
+    mediaUrl: post.mediaUrl,
+    caption: post.caption,
+    createdAt: post.createdAt,
+    likesCount: likes.length,
+    commentsCount: comments.length,
+    comments: comments.map((c) => ({
+      phone: c.phone === currentPhone ? c.phone : '',
+      name: c.name,
+      text: c.text,
+      createdAt: c.createdAt
+    })),
+    isLiked: likes.some((l) => l.phone === currentPhone),
+    isMine
+  };
+};
+
+/** Phones that blocked the user or were blocked by them. */
+const getBlockedPhones = async (phone) => {
+  const blocks = await Block.find({ $or: [{ blockerPhone: phone }, { blockedPhone: phone }] }).lean();
+  return blocks.map((b) => (b.blockerPhone === phone ? b.blockedPhone : b.blockerPhone));
 };
 
 /**
@@ -60,9 +81,14 @@ exports.createPost = async (req, res) => {
     }
 
     const authorName = `${authorUser.firstName || ''} ${authorUser.lastName || ''}`.trim() || 'Community Member';
-    const authorPhoto = (authorUser.uploadedPhotos && authorUser.uploadedPhotos.length > 0)
-      ? authorUser.uploadedPhotos[0]
-      : '';
+    const authorPhoto = publicPhoto(authorUser);
+
+    // Base64 from the gallery goes to Cloudinary; anything else must be a web URL
+    if (mediaUrl.startsWith('data:image/')) {
+      mediaUrl = await cloudinaryService.uploadImage(mediaUrl);
+    } else if (!/^https?:\/\//i.test(mediaUrl)) {
+      return res.status(400).json({ status: 'error', message: 'Please provide a valid image URL (starting with https://).' });
+    }
 
     const newPost = new Post({
       author: authorUser._id,
@@ -76,16 +102,15 @@ exports.createPost = async (req, res) => {
     });
 
     await newPost.save();
-    await invalidateFeedCache();
 
     return res.status(201).json({
       status: 'success',
       message: 'Post created successfully!',
-      data: newPost
+      data: formatPost(newPost, userPhone)
     });
   } catch (error) {
     console.error('[Create Post Error]:', error);
-    return res.status(500).json({ status: 'error', message: 'Failed to create post: ' + (error.message || 'Server error') });
+    return res.status(500).json({ status: 'error', message: 'Failed to create post. Please try again.' });
   }
 };
 
@@ -103,14 +128,7 @@ exports.getFeedPosts = async (req, res) => {
     const limit = !isNaN(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 50) : 20;
     const skip = (page - 1) * limit;
 
-    let blockedPhones = [];
-    if (currentPhone) {
-      const blocks = await Block.find({
-        $or: [{ blockerPhone: currentPhone }, { blockedPhone: currentPhone }]
-      }).lean();
-      blockedPhones = blocks.map(b => b.blockerPhone === currentPhone ? b.blockedPhone : b.blockerPhone);
-    }
-
+    const blockedPhones = await getBlockedPhones(currentPhone);
     const query = {
       authorPhone: { $nin: blockedPhones }
     };
@@ -121,33 +139,7 @@ exports.getFeedPosts = async (req, res) => {
       .limit(limit)
       .lean();
 
-    const formattedPosts = posts.map(p => {
-      const isLiked = Boolean(currentPhone && Array.isArray(p.likes) && p.likes.some(l => l.phone === currentPhone));
-      const isMine = Boolean(currentPhone && p.authorPhone === currentPhone);
-
-      return {
-        id: p._id.toString(),
-        _id: p._id.toString(),
-        authorPhone: p.authorPhone,
-        authorName: p.authorName,
-        authorPhoto: p.authorPhoto,
-        authorCity: p.authorCity,
-        location: p.location,
-        mediaUrl: p.mediaUrl,
-        caption: p.caption,
-        createdAt: p.createdAt,
-        likesCount: p.likes ? p.likes.length : 0,
-        commentsCount: p.comments ? p.comments.length : 0,
-        comments: (p.comments || []).map(c => ({
-          phone: c.phone,
-          name: c.name,
-          text: c.text,
-          createdAt: c.createdAt
-        })),
-        isLiked,
-        isMine
-      };
-    });
+    const formattedPosts = posts.map((post) => formatPost(post, currentPhone));
 
     return res.status(200).json({
       status: 'success',
@@ -172,32 +164,18 @@ exports.getUserPosts = async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Valid phone parameter required.' });
     }
 
-    const posts = await Post.find({ authorPhone: phone.trim() })
+    const identifier = phone.trim();
+    const author = isObjectId(identifier) ? await User.findById(identifier).lean() : null;
+    const authorPhone = author ? author.phone : identifier;
+    if ((await getBlockedPhones(currentPhone)).includes(authorPhone)) {
+      return res.status(200).json({ status: 'success', data: [] });
+    }
+
+    const posts = await Post.find({ authorPhone })
       .sort({ createdAt: -1 })
       .lean();
 
-    const formattedPosts = posts.map(p => {
-      const isLiked = Boolean(currentPhone && Array.isArray(p.likes) && p.likes.some(l => l.phone === currentPhone));
-      const isMine = Boolean(currentPhone && p.authorPhone === currentPhone);
-
-      return {
-        id: p._id.toString(),
-        _id: p._id.toString(),
-        authorPhone: p.authorPhone,
-        authorName: p.authorName,
-        authorPhoto: p.authorPhoto,
-        authorCity: p.authorCity,
-        location: p.location,
-        mediaUrl: p.mediaUrl,
-        caption: p.caption,
-        createdAt: p.createdAt,
-        likesCount: p.likes ? p.likes.length : 0,
-        commentsCount: p.comments ? p.comments.length : 0,
-        comments: p.comments || [],
-        isLiked,
-        isMine
-      };
-    });
+    const formattedPosts = posts.map((post) => formatPost(post, currentPhone));
 
     return res.status(200).json({
       status: 'success',
@@ -224,23 +202,24 @@ exports.likePost = async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Invalid post ID format.' });
     }
 
-    const post = await Post.findById(id);
+    // Atomic, so two quick taps cannot add the same like twice or lose someone else's
+    let isLiked = true;
+    let post = await Post.findOneAndUpdate(
+      { _id: id, 'likes.phone': { $ne: currentPhone } },
+      { $push: { likes: { phone: currentPhone, likedAt: new Date() } } },
+      { returnDocument: 'after' }
+    );
+    if (!post) {
+      isLiked = false;
+      post = await Post.findOneAndUpdate(
+        { _id: id },
+        { $pull: { likes: { phone: currentPhone } } },
+        { returnDocument: 'after' }
+      );
+    }
     if (!post) {
       return res.status(404).json({ status: 'error', message: 'Post not found.' });
     }
-
-    const existingIdx = post.likes.findIndex(l => l.phone === currentPhone);
-    let isLiked = false;
-
-    if (existingIdx > -1) {
-      post.likes.splice(existingIdx, 1);
-      isLiked = false;
-    } else {
-      post.likes.push({ phone: currentPhone, likedAt: new Date() });
-      isLiked = true;
-    }
-
-    await post.save();
 
     return res.status(200).json({
       status: 'success',
@@ -284,12 +263,8 @@ exports.addComment = async (req, res) => {
     if (now - lastCommentTime < 1500) {
       return res.status(429).json({ status: 'error', message: 'Posting too fast. Please wait a moment.' });
     }
+    if (recentCommentTimes.size > 5000) recentCommentTimes.clear();
     recentCommentTimes.set(currentPhone, now);
-
-    const post = await Post.findById(id);
-    if (!post) {
-      return res.status(404).json({ status: 'error', message: 'Post not found.' });
-    }
 
     const user = await User.findOne({ phone: currentPhone }).lean();
     const name = user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() || 'Member' : 'Member';
@@ -301,8 +276,14 @@ exports.addComment = async (req, res) => {
       createdAt: new Date()
     };
 
-    post.comments.push(comment);
-    await post.save();
+    const post = await Post.findOneAndUpdate(
+      { _id: id },
+      { $push: { comments: comment } },
+      { returnDocument: 'after' }
+    );
+    if (!post) {
+      return res.status(404).json({ status: 'error', message: 'Post not found.' });
+    }
 
     return res.status(201).json({
       status: 'success',
@@ -335,12 +316,11 @@ exports.deletePost = async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Post not found.' });
     }
 
-    if (post.authorPhone !== currentPhone && !req.user.isAdmin && !req.user.isDeveloper) {
+    if (post.authorPhone !== currentPhone && !req.user.isAdmin) {
       return res.status(403).json({ status: 'error', message: 'You can only delete your own posts.' });
     }
 
     await Post.deleteOne({ _id: id });
-    await invalidateFeedCache();
 
     return res.status(200).json({
       status: 'success',

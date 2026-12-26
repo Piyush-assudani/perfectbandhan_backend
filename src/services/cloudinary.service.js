@@ -22,6 +22,38 @@ class CloudinaryService {
     }
   }
 
+  /** Stores a photo that only a signed link can open. Returns its id, never a public URL. */
+  async uploadPrivateImage(dataUri) {
+    if (!this.isReady) throw new Error('Cloudinary is not configured.');
+    const buffer = await sharp(Buffer.from(dataUri.split(',')[1], 'base64'))
+      .rotate()
+      .resize({ width: 1000, withoutEnlargement: true })
+      .webp({ quality: 85 })
+      .toBuffer();
+    const uploaded = await cloudinary.uploader.upload(`data:image/webp;base64,${buffer.toString('base64')}`, {
+      folder: 'sindhi_shadi/verification',
+      resource_type: 'image',
+      type: 'authenticated'
+    });
+    return uploaded.public_id;
+  }
+
+  privateImageUrl(publicId) {
+    return cloudinary.url(publicId, { type: 'authenticated', sign_url: true, secure: true, format: 'webp' });
+  }
+
+  async deletePrivateImage(publicId) {
+    if (!this.isReady || !publicId) return;
+    await cloudinary.uploader.destroy(publicId, { type: 'authenticated', invalidate: true });
+  }
+
+  /** Removes a normal upload by its URL. Links to other sites are left alone. */
+  async deleteImage(url) {
+    const match = /res\.cloudinary\.com\/[^/]+\/image\/upload\/(?:v\d+\/)?(sindhi_shadi\/[^.?]+)/.exec(url || '');
+    if (!this.isReady || !match) return;
+    await cloudinary.uploader.destroy(match[1], { invalidate: true });
+  }
+
   async uploadImage(base64Str) {
     if (!this.isReady) {
       console.warn('[Cloudinary Service] Service not configured. Returning simulated mock photo URL.');
