@@ -7,12 +7,11 @@ class WhatsAppService {
     console.log('[WhatsApp Service] ⚠️  WhatsApp disabled — running in LOG-ONLY mode.');
   }
 
-  async sendOtp(phone, otp) {
-    // WhatsApp disabled — print OTP to terminal for manual sharing
-    console.log('=======================================================');
-    console.log(`[OTP LOG] +91 ${phone}  →  OTP: ${otp}`);
-    console.log('=======================================================');
-    return true; // Return true so auth flow completes normally
+  async sendOtp(phone, _otp) {
+    // WhatsApp disabled — never print plaintext OTPs to logs
+    const maskedPhone = String(phone).slice(-4).padStart(String(phone).length, '*');
+    console.log(`[OTP LOG] WhatsApp disabled; OTP request skipped for ${maskedPhone}`);
+    return false;
   }
 
   async sendCustomMessage(phone, message) {

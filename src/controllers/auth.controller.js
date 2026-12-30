@@ -454,6 +454,9 @@ exports.googleLogin = async (req, res) => {
     if (!googleUser) {
       return res.status(401).json({ status: 'error', message: 'Invalid Google Sign-In token.' });
     }
+    if (String(googleUser.email_verified) !== 'true') {
+      return res.status(401).json({ status: 'error', message: 'Google account email is not verified.' });
+    }
 
     const { email, sub: googleId } = googleUser;
     if (!email) {

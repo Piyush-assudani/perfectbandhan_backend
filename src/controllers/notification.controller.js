@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Notification = require('../models/notification.model');
 const User = require('../models/user.model');
 const fcmService = require('../services/fcm.service');
@@ -57,6 +58,9 @@ exports.deleteUserNotification = async (req, res) => {
   try {
     const userPhone = req.user.phone;
     const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: 'Invalid notification id' });
+    }
     await Notification.findByIdAndUpdate(id, {
       $addToSet: { deletedBy: userPhone }
     });

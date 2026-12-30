@@ -1403,11 +1403,18 @@ exports.updateFcmToken = async (req, res) => {
     }
 
     const { fcmToken } = req.body;
-    if (!fcmToken) {
+    if (typeof fcmToken !== 'string') {
       return res.status(400).json({ status: 'error', message: 'FCM token is required.' });
     }
 
     const user = await User.findOne({ phone: req.user.phone });
+    if (!fcmToken) {
+      // Empty token clears push registration on logout
+      if (user && user.fcmToken) {
+        await User.updateOne({ _id: user._id }, { $set: { fcmToken: '' } });
+      }
+      return res.status(200).json({ status: 'success', message: 'FCM token cleared.' });
+    }
     if (user && user.fcmToken !== fcmToken) {
       // One device, one account: after switching accounts the previous one must stop getting pushes here
       await User.updateMany({ fcmToken, _id: { $ne: user._id } }, { $set: { fcmToken: '' } });
